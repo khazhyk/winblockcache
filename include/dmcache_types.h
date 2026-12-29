@@ -1,8 +1,8 @@
 /*
- * winblockcache - Portable types, constants, and status codes
+ * winblockcache - Core Types, Constants, and Status Codes (Windows-only)
  *
- * Compatible with both Windows Kernel-Mode Driver Framework (WDK C/C++)
- * and standard C11 user-mode compilers (MSVC, GCC, Clang).
+ * Compatible with Windows Kernel-Mode Driver Framework (WDK / _KERNEL_MODE)
+ * and Windows user-mode MSVC builds (_WIN32).
  */
 
 #ifndef DMCACHE_TYPES_H
@@ -36,30 +36,23 @@ typedef bool     dmc_bool;
 #define DMC_FALSE false
 #endif
 
-#if defined(_MSC_VER)
 #define DMC_PACK_BEGIN __pragma(pack(push, 1))
 #define DMC_PACK_END   __pragma(pack(pop))
 #define DMC_PACKED
 #define DMC_STATIC_ASSERT(cond, msg) static_assert((cond), msg)
-#else
-#define DMC_PACK_BEGIN
-#define DMC_PACK_END
-#define DMC_PACKED __attribute__((packed))
-#define DMC_STATIC_ASSERT(cond, msg) _Static_assert((cond), msg)
-#endif
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* Fundamental block indices matching Linux dm-cache terminology */
-typedef dmc_u64 dmc_oblock_t; /* Origin (slow backing device) block index */
-typedef dmc_u32 dmc_cblock_t; /* Cache (fast SSD/NVMe device) block index */
+/* Fundamental block indices */
+typedef dmc_u64 dmc_oblock_t; /* Origin (slow backing volume) block index */
+typedef dmc_u32 dmc_cblock_t; /* Cache (fast SSD/NVMe partition) block index */
 
 #define DMC_INVALID_OBLOCK ((dmc_oblock_t)(~0ULL))
 #define DMC_INVALID_CBLOCK ((dmc_cblock_t)(~0U))
 
-/* Block size bounds (matching Linux dm-cache: 32 KiB min, 1 GiB max, power of 2) */
+/* Block size bounds (32 KiB min, 1 GiB max, power of 2) */
 #define DMC_MIN_BLOCK_SIZE     (32U * 1024U)
 #define DMC_DEFAULT_BLOCK_SIZE (64U * 1024U)
 #define DMC_MAX_BLOCK_SIZE     (1024U * 1024U * 1024U)
@@ -80,7 +73,7 @@ typedef enum dmc_status {
     DMC_ERR_EXISTS = -10
 } dmc_status_t;
 
-/* Cache operating modes (identical semantics to Linux dm-cache) */
+/* Cache operating modes */
 typedef enum dmc_mode {
     DMC_MODE_WRITETHROUGH = 0,
     DMC_MODE_WRITEBACK    = 1,
@@ -89,7 +82,7 @@ typedef enum dmc_mode {
 
 /* Eviction / migration policy types */
 typedef enum dmc_policy_type {
-    DMC_POLICY_SMQ     = 0, /* Stochastic Multi-Queue (default in modern Linux dm-cache) */
+    DMC_POLICY_SMQ     = 0, /* Stochastic Multi-Queue */
     DMC_POLICY_CLEANER = 1  /* Drain all dirty blocks to origin; no new promotions */
 } dmc_policy_type_t;
 
@@ -120,7 +113,7 @@ typedef struct dmc_config {
     dmc_u32 block_size;           /* Bytes per cache block (power of 2, >= 32 KiB) */
     dmc_mode_t mode;              /* WRITETHROUGH / WRITEBACK / PASSTHROUGH */
     dmc_policy_type_t policy;     /* SMQ or CLEANER */
-    dmc_u32 migration_threshold;  /* Max bytes/sec (0 = unlimited) or per-burst cap */
+    dmc_u32 migration_threshold;  /* Reserved for rate-limiting */
     dmc_u32 dirty_high_watermark; /* Percent (0-100) to trigger eager writeback (default 70) */
     dmc_u32 sequential_threshold; /* Contiguous block hits before treating as seq scan (default 16) */
     dmc_bool format_metadata;     /* True to initialize fresh metadata; false to open/recover existing */

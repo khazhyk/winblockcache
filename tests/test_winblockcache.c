@@ -731,8 +731,124 @@ static void test_randomized_oracle_stress(void) {
     printf("[PASS] test_randomized_oracle_stress (1500 ops verified byte-for-byte)\n");
 }
 
+/* ---------- Test 11: Win32 Multi-Threaded Concurrent I/O + Live Mode-Toggle Stress ---------- */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+typedef struct mt_worker_ctx {
+    dmc_engine_t *eng;
+    dmc_u32       block_size;
+    dmc_u32       worker_id;
+    dmc_u32       num_blocks;
+    volatile LONG *stop_flag;
+    volatile LONG *errors;
+} mt_worker_ctx_t;
+
+static DWORD WINAPI mt_io_worker(LPVOID param) {
+    mt_worker_ctx_t *w = (mt_worker_ctx_t *)param;
+    dmc_u8 *wbuf = (dmc_u8 *)malloc(w->block_size);
+    dmc_u8 *rbuf = (dmc_u8 *)malloc(w->block_size);
+    dmc_u32 iter;
+
+    if (!wbuf || !rbuf) {
+        InterlockedIncrement(w->errors);
+        free(wbuf);
+        free(rbuf);
+        return 1;
+    }
+
+    /* Each worker owns a disjoint stripe of 4 origin blocks to verify zero cross-thread corruption */
+    for (iter = 0; iter < 120U && InterlockedCompareExchange(w->stop_flag, 0, 0) == 0; ++iter) {
+        dmc_u32 blk = (w->worker_id * 4U) + (iter % 4U);
+        dmc_u8 pattern = (dmc_u8)((w->worker_id * 41U + iter * 7U) & 0xFFU);
+        memset(wbuf, pattern, w->block_size);
+
+        if (dmc_engine_write(w->eng, (dmc_u64)blk * w->block_size, wbuf, w->block_size) != DMC_OK) {
+            InterlockedIncrement(w->errors);
+            break;
+        }
+        if (dmc_engine_read(w->eng, (dmc_u64)blk * w->block_size, rbuf, w->block_size) != DMC_OK) {
+            InterlockedIncrement(w->errors);
+            break;
+        }
+        if (memcmp(wbuf, rbuf, w->block_size) != 0) {
+            InterlockedIncrement(w->errors);
+            break;
+        }
+    }
+
+    free(wbuf);
+    free(rbuf);
+    return 0;
+}
+
+static void test_win32_concurrent_live_toggle(void) {
+    const dmc_u32 bs = DMC_MIN_BLOCK_SIZE;
+    mem_bdev_t orig_m, cache_m, meta_m;
+    dmc_bdev_t orig_d, cache_d, meta_d;
+    dmc_config_t cfg;
+    dmc_engine_t *eng = NULL;
+    HANDLE threads[4];
+    mt_worker_ctx_t ctxs[4];
+    volatile LONG stop_flag = 0;
+    volatile LONG errors = 0;
+    dmc_stats_t st;
+    int t;
+
+    mem_bdev_init(&orig_m, &orig_d, (dmc_u64)bs * 32ULL, DMC_FALSE);
+    mem_bdev_init(&cache_m, &cache_d, (dmc_u64)bs * 8ULL, DMC_FALSE);
+    mem_bdev_init(&meta_m, &meta_d, dmc_meta_required_bytes(8U), DMC_TRUE);
+
+    dmc_config_default(&cfg);
+    cfg.block_size = bs;
+    cfg.mode = DMC_MODE_WRITEBACK;
+    cfg.dirty_high_watermark = 60U;
+    cfg.format_metadata = DMC_TRUE;
+    ASSERT_EQ(dmc_engine_create(&orig_d, &cache_d, &meta_d, &cfg, &eng), DMC_OK);
+
+    for (t = 0; t < 4; ++t) {
+        ctxs[t].eng = eng;
+        ctxs[t].block_size = bs;
+        ctxs[t].worker_id = (dmc_u32)t;
+        ctxs[t].num_blocks = 32U;
+        ctxs[t].stop_flag = &stop_flag;
+        ctxs[t].errors = &errors;
+        threads[t] = CreateThread(NULL, 0, mt_io_worker, &ctxs[t], 0, NULL);
+        ASSERT_TRUE(threads[t] != NULL);
+    }
+
+    /* Toggle modes live (writeback -> passthrough -> writethrough -> writeback) while 4 threads hammer I/O */
+    for (t = 0; t < 6; ++t) {
+        Sleep(5);
+        ASSERT_EQ(dmc_engine_set_mode(eng, DMC_MODE_PASSTHROUGH), DMC_OK);
+        ASSERT_EQ(dmc_engine_get_stats(eng, &st), DMC_OK);
+        ASSERT_EQ(st.dirty_blocks, 0U);
+        Sleep(3);
+        ASSERT_EQ(dmc_engine_set_mode(eng, DMC_MODE_WRITETHROUGH), DMC_OK);
+        Sleep(3);
+        ASSERT_EQ(dmc_engine_set_mode(eng, DMC_MODE_WRITEBACK), DMC_OK);
+    }
+
+    WaitForMultipleObjects(4, threads, TRUE, INFINITE);
+    for (t = 0; t < 4; ++t) {
+        CloseHandle(threads[t]);
+    }
+    ASSERT_EQ(errors, 0);
+
+    /* Final live detach simulation: switch to passthrough and verify 0 dirty blocks */
+    ASSERT_EQ(dmc_engine_set_mode(eng, DMC_MODE_PASSTHROUGH), DMC_OK);
+    ASSERT_EQ(dmc_engine_get_stats(eng, &st), DMC_OK);
+    ASSERT_EQ(st.dirty_blocks, 0U);
+
+    ASSERT_EQ(dmc_engine_destroy(eng, DMC_TRUE), DMC_OK);
+    mem_bdev_free(&orig_m);
+    mem_bdev_free(&cache_m);
+    mem_bdev_free(&meta_m);
+    printf("[PASS] test_win32_concurrent_live_toggle (4 threads + live WB/PT/WT switches)\n");
+}
+
 int main(void) {
-    printf("Running winblockcache core test suite...\n");
+    printf("Running winblockcache Windows core test suite...\n");
     test_crc32c_known_vector();
     test_metadata_dual_bank_and_torn_write();
     test_writethrough_basic_and_unaligned();
@@ -743,6 +859,7 @@ int main(void) {
     test_discard_trim_semantics();
     test_crash_recovery_writeback();
     test_randomized_oracle_stress();
-    printf("All 10 test suites PASSED!\n");
+    test_win32_concurrent_live_toggle();
+    printf("All 11 test suites PASSED!\n");
     return 0;
 }

@@ -86,6 +86,7 @@
     <ClCompile Include="..\core\dmc_engine.c" />
     <!-- Windows KMDF driver & kernel PAL -->
     <ClCompile Include="pal_wdk.c" />
+    <ClCompile Include="registry.c" />
     <ClCompile Include="device.c" />
     <ClCompile Include="io_queue.c" />
     <ClCompile Include="driver.c" />

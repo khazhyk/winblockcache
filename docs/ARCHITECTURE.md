@@ -2,7 +2,7 @@
 
 ## 1. Windows Storage Stack Placement
 
-`winblockcache.sys` installs as a **KMDF Volume Class Upper Filter Driver** (`ClassGuid = {71A27CDD-812A-11D0-BEC7-08002BE2092F}`, `StartType = SERVICE_BOOT_START`):
+`winblockcache.sys` installs as a **Universal KMDF Volume Class Upper Filter Driver** (`ClassGuid = {71A27CDD-812A-11D0-BEC7-08002BE2092F}`, `StartType = SERVICE_BOOT_START`):
 
 ```text
   +----------------------------------------------------------+
@@ -11,10 +11,11 @@
                                | IRP_MJ_READ / WRITE / FLUSH / TRIM
                                v
   +----------------------------------------------------------+
-  |  winblockcache.sys (KMDF Volume Upper Filter)             |
-  |   - Unbound volume: SEND_AND_FORGET (zero overhead)      |
-  |   - Bound volume  : dmc_engine (PASSIVE_LEVEL / WorkItem)|
-  |   - Control Dev   : \\.\WinBlockCacheCtl (winblockcachectl.exe)   |
+  |  winblockcache.sys (KMDF Volume Upper Filter)            |
+  |   - 3-State EX_RUNDOWN_REF I/O Gate                      |
+  |   - Special-File Guard (Blocks Boot/Paging/Hiber/Dump)   |
+  |   - Registry Binding Store + Boot Auto-Reattach          |
+  |   - Control Device: \\.\WinBlockCacheCtl (ABI v2)        |
   +--------+---------------------------+----------+----------+
            | Local WDFIOTARGET         | Remote   | Remote
            | (Origin Volume)           | Target   | Target
@@ -25,21 +26,42 @@
   +-----------------+         +------------+  +------------+
 ```
 
-### Why Volume Upper Filter instead of Disk Upper Filter?
-- Volume objects (`\Device\HarddiskVolumeX`) present a clean, contiguous 0-based byte address space for a single partition/filesystem without mixing GPT/MBR headers or unrelated partitions on the same physical disk.
-- Cache and metadata partitions live on a separate fast NVMe/SSD and are opened exclusively (`ShareAccess = 0`) via `WdfIoTargetOpen` (`WDF_IO_TARGET_OPEN_PARAMS_INIT_OPEN_BY_NAME`), preventing Windows from accidentally mounting a filesystem over raw cache or metadata partitions.
+---
 
-### IRQL & Synchronization Model
-- Windows storage I/O requests may arrive at `DISPATCH_LEVEL`.
-- `dmc_engine` performs synchronous block I/O (`WdfIoTargetSendReadSynchronously` / `WdfIoTargetSendWriteSynchronously`) and uses `KMUTEX` locks (`PASSIVE_LEVEL`, keeping IRQL at `PASSIVE_LEVEL` unlike `FAST_MUTEX` which elevates to `APC_LEVEL`).
-- When a request arrives at `PASSIVE_LEVEL`, it executes inline with zero thread handoff; when it arrives at `IRQL > PASSIVE_LEVEL`, `io_queue.c` dispatches it to a `WDFWORKITEM` which runs at `PASSIVE_LEVEL` and completes the `WDFREQUEST` asynchronously.
-- Safe detach uses an atomic active flag (`CacheActive`) paired with an `InFlightIo` counter and `DrainEvent`, guaranteeing all active requests finish before `dmc_engine_destroy` runs.
+## 2. Coherent Live Attach & Detach (`EX_RUNDOWN_REF` Gate)
+
+Every intercepted volume maintains a 3-state I/O gate (`IoState`) paired with two `EX_RUNDOWN_REF` rundown counters (`PassThroughRundown`, `ActiveRundown`) and a notification event (`TransitionDoneEvent`):
+
+- **`DMC_IO_PASSTHROUGH`**: Acquires `PassThroughRundown`, forwards requests to the lower volume stack with a lightweight completion callback (`dmc_passthrough_completion`), and releases `PassThroughRundown` on completion.
+- **`DMC_IO_ACTIVE`**: Acquires `ActiveRundown` and dispatches Read/Write/Flush/TRIM into `dmc_engine` (inline at `PASSIVE_LEVEL`, or deferred via `WDFWORKITEM` if arriving at `DISPATCH_LEVEL`).
+- **`DMC_IO_TRANSITIONING`**: Held briefly during the final handoff of attach or detach. Incoming requests pause on `TransitionDoneEvent` (via `WDFWORKITEM` if elevated IRQL) and re-evaluate `IoState` once the transition completes — no request fails and no request bypasses dirty cache state.
+
+### Live Attach Sequence (`DmcAttachCacheToFilter`)
+1. Rejects protected volumes (`SpecialFileCount > 0`).
+2. Opens remote cache and metadata partitions exclusively (`ShareAccess = 0`) and initializes/recovers `dmc_engine` while the volume remains online in `PASSTHROUGH`.
+3. Enters `DMC_IO_TRANSITIONING`, drains every in-flight pass-through I/O (`ExWaitForRundownProtectionRelease(&PassThroughRundown)`), and flushes the origin volume.
+4. Starts the background writeback thread, optionally writes the persistent binding to the Registry, re-arms `ActiveRundown`, flips `IoState = DMC_IO_ACTIVE`, and signals `TransitionDoneEvent`.
+
+### Writeback-Safe Live Detach Sequence (`DmcDetachCacheFromFilter`)
+1. Stops the background writeback thread while `IoState` is **still `DMC_IO_ACTIVE`**.
+2. Unless `DMC_DESTROY_FLAG_FORCE` is set, calls `dmc_engine_set_mode(Engine, DMC_MODE_PASSTHROUGH)` while **still `DMC_IO_ACTIVE`**. This flushes all dirty blocks to origin atomically while every concurrent read/write continues seeing coherent data through `dmc_engine`.
+3. Enters `DMC_IO_TRANSITIONING` and drains all in-flight cached I/O (`ExWaitForRundownProtectionRelease(&ActiveRundown)`).
+4. Tears down `dmc_engine` with `CLEAN_SHUTDOWN`, closes remote targets, removes the registry binding (unless `DMC_DESTROY_FLAG_KEEP_BINDING` is set, such as during system shutdown), re-arms `PassThroughRundown`, flips `IoState = DMC_IO_PASSTHROUGH`, and signals `TransitionDoneEvent`.
 
 ---
 
-## 2. Crash-Safe Dual-Bank On-Disk Metadata
+## 3. Boot-Time Auto-Reattach & Special-File Protection
 
-All metadata I/O is strictly 4096-byte page-aligned so raw unbuffered disk I/O succeeds on both 512e and 4Kn drives.
+- **Reboot-Stable Volume Identity**: On `EvtDeviceSelfManagedIoInit` (which runs during PnP Start **before NTFS mounts the volume**), `DmcQueryVolumeUniqueId` queries `IOCTL_MOUNTDEV_QUERY_UNIQUE_ID` and encodes the GPT partition GUID / MBR unique ID as `VOL_<HEX>`.
+- **Registry Bindings**: Persistent bindings live under `HKLM\SYSTEM\CurrentControlSet\Services\WinBlockCache\Parameters\Bindings\<VolumeUniqueId>` via Universal KMDF `WdfRegistry*` APIs.
+- **Fail-Closed Writeback Safety**: If a persisted `WRITEBACK` binding fails to auto-attach at boot (e.g., the cache SSD is unplugged or corrupt), `DmcTryAutoAttachOnBoot` returns `STATUS_DEVICE_NOT_READY`, preventing NTFS from mounting a stale origin volume. Persisted `WRITETHROUGH`/`PASSTHROUGH` bindings safely fall back to pass-through with a warning.
+- **Boot / Paging / Hibernation / Crashdump Guard**: `EvtDeviceUsageNotificationEx` tracks `WdfSpecialFilePaging`, `WdfSpecialFileHibernation`, `WdfSpecialFileDump`, and `WdfSpecialFileBoot`. Attaching a cache to a protected volume is refused (`STATUS_NOT_SUPPORTED`), and placing a special file onto an actively cached volume is denied (`STATUS_ACCESS_DENIED`).
+
+---
+
+## 4. Crash-Safe Dual-Bank On-Disk Metadata
+
+All metadata I/O is 4096-byte page-aligned for raw unbuffered disk compatibility on both 512e and 4Kn drives:
 
 ```text
 Offset 0x0000 : [ Superblock Slot A (4096 B, CRC32C) ]  <-- odd generations
@@ -48,41 +70,20 @@ Offset 0x2000 : [ Bank 0: Mappings (N * 16 B, aligned) | Hints (N * 4 B, aligned
 Offset Bank1  : [ Bank 1: Mappings (N * 16 B, aligned) | Hints (N * 4 B, aligned) ]
 ```
 
-### Atomic Commit Protocol
-1. Flush `cache_dev` (ensuring newly written cache blocks are durable).
-2. Write mappings and SMQ policy hints to the **inactive bank** (`1 - active_bank`).
-3. Flush `meta_dev`.
-4. Write the new `dmc_disk_superblock_t` (`generation + 1`, flipped `active_bank`, `mappings_crc32c`, `hints_crc32c`, `superblock_crc32c`) to the alternate superblock slot (`(generation + 1) & 1`).
-5. Flush `meta_dev`.
-
-### Crash Recovery (`dmc_meta_open`)
-1. Reads both Superblock Slot A and Slot B and verifies magic (`"WBLKCACH"`), version, geometry, and `superblock_crc32c`.
-2. Orders valid superblocks by `generation` descending.
-3. Loads the candidate's `active_bank` and verifies `mappings_crc32c` and `hints_crc32c`. If the newest generation suffered a torn write or bank corruption, recovery automatically falls back to the previous generation's intact superblock and bank.
-4. If `DMC_SB_FLAG_CLEAN_SHUTDOWN` is absent (or fallback occurred), sets `recovered_from_crash = 1`, reconstructs in-memory SMQ clean/dirty queues from persisted mappings, and preserves all `VALID | DIRTY` blocks in writeback mode.
+Commits flush cache data first, write mappings + SMQ hints to the inactive bank, flush metadata, flip the superblock in the alternate slot with `generation + 1` and Castagnoli CRC32C, and flush metadata again. On recovery, `dmc_meta_open` validates both slots and falls back to the previous generation if the newest superblock or bank suffered a torn write.
 
 ---
 
-## 3. Stochastic Multi-Queue (SMQ) & Cleaner Policy
+## 5. Stochastic Multi-Queue (SMQ) & Cleaner Policy
 
-Modeled on Linux `dm-cache-policy-smq`:
-- **Preallocated Pools**: All hash chains, doubly-linked MQ nodes, shadow entries, and hotspot entries are allocated once during `dmc_smq_create`. Zero heap allocations occur in the I/O path.
-- **O(1) Level Selection**: Each multi-queue tracks non-empty levels via a 64-bit `non_empty_mask`, making victim selection and writeback work selection O(1).
-- **Scan Resistance**:
-  - An 8-stream sequential detector (`sequential_threshold`, default 16 contiguous blocks) prevents large linear backups or media scans from evicting a random hot working set.
-  - A 64-level Shadow (ghost) queue tracks recently seen uncached `oblock`s, combined with a 16-level coarse Hotspot queue (16 contiguous blocks per hotspot).
-  - Anti-thrash hysteresis requires a candidate's effective level to beat the coldest clean victim by `+1` level (or coldest dirty victim by `+2` levels when no clean blocks remain).
-- **Aging**: Periodic O(1) rotating demotion gradually cools stale entries so newly hot workloads naturally replace old ones.
-- **Cleaner Mode**: Disables all promotions and directs the background thread (`DmcBgWritebackThreadRoutine`) to drain dirty blocks from lowest level upward.
+- Preallocated pools with zero heap allocations on the hot I/O path.
+- 64-level Clean, Dirty, and Shadow multi-queues with O(1) bitmask level lookup.
+- 16-level spatial Hotspot queue + 8-stream sequential scan detector (`sequential_threshold`, default 16 blocks).
+- Anti-thrash promotion hysteresis (`+1` level over coldest clean block, `+2` levels over coldest dirty block) and periodic O(1) rotating aging.
 
 ---
 
-## 4. Caching Modes
+## 6. Known Limitations & Future Performance Work
 
-| Mode | Read Hit | Read Miss | Write Hit | Write Miss |
-| --- | --- | --- | --- | --- |
-| **Writethrough** | Read cache | Read origin (+ promote if SMQ approves) | Write origin + cache (clean) | Write origin (+ promote to cache if SMQ approves) |
-| **Writeback** | Read cache | Read origin (+ promote; write back dirty victim first if replacing) | Write cache only (mark `DIRTY`) | If SMQ promotes: full-block writes skip origin completely; partial writes RMW into cache (`DIRTY`). Else write origin. |
-| **Passthrough** | Bypass to origin | Bypass to origin | Invalidate stale clean cache entry + write origin | Write origin |
-
-Switching away from `WRITEBACK` via `dmc_engine_set_mode` automatically flushes all dirty blocks to origin before changing mode.
+- **Engine Lock Granularity**: `dmc_engine` currently serializes cached I/O per volume under a single `KMUTEX` with synchronous `WdfIoTargetSend*Synchronously` backend transfers. Replacing this with per-block locks and asynchronous WDF completion routines is the main step needed for high queue-depth NVMe throughput.
+- **Real-Hardware / VM Validation**: CI verifies compilation, `InfVerif`, `ApiValidator`, `Inf2Cat`, and user-mode unit/concurrency/oracle tests on Windows, but real kernel runtime verification requires running `scripts/run-driver-tests.ps1` with Driver Verifier inside a test-signed Windows VM.

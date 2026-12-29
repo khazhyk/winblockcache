@@ -1,9 +1,7 @@
 /*
- * winblockcache - Shared Windows Kernel <-> User-Mode IOCTL Interface
+ * winblockcache - Shared Windows Kernel <-> User-Mode IOCTL Interface (ABI v2)
  *
- * Used by both the KMDF filter driver (driver/) and the management CLI
- * (cli/winblockcachectl.c). All structures use fixed-width fields and explicit
- * padding so x64 and ARM64 ABIs match cleanly.
+ * Used by both winblockcache.sys (driver/) and winblockcachectl.exe (cli/).
  */
 
 #ifndef DMCACHE_IOCTL_H
@@ -11,17 +9,10 @@
 
 #include "dmcache_types.h"
 
-#if defined(_WIN32) || defined(_KERNEL_MODE)
+#ifndef _KERNEL_MODE
 #ifndef CTL_CODE
 #include <winioctl.h>
 #endif
-#else
-/* Portable fallback definitions for non-Windows syntax checks */
-#define METHOD_BUFFERED   0
-#define FILE_READ_ACCESS  0x0001
-#define FILE_WRITE_ACCESS 0x0002
-#define CTL_CODE(DeviceType, Function, Method, Access) \
-    (((DeviceType) << 16) | ((Access) << 14) | ((Function) << 2) | (Method))
 #endif
 
 #define DMC_DEVICE_TYPE         0x8090U
@@ -30,8 +21,16 @@
 #define DMC_CTL_USER_PATH_W     L"\\\\.\\WinBlockCacheCtl"
 
 #define DMC_MAX_PATH_CHARS      260U
+#define DMC_MAX_VOLID_CHARS     96U
 #define DMC_MAX_INSTANCES       64U
-#define DMC_IOCTL_ABI_VERSION   1U
+#define DMC_IOCTL_ABI_VERSION   2U
+
+/* Create flags */
+#define DMC_CREATE_FLAG_PERSIST (1U << 0) /* Save binding to Registry for boot auto-reattach */
+
+/* Destroy flags */
+#define DMC_DESTROY_FLAG_FORCE        (1U << 0) /* Skip dirty flush (emergency detach) */
+#define DMC_DESTROY_FLAG_KEEP_BINDING (1U << 1) /* Keep registry binding for next boot */
 
 /* Control IOCTLs */
 #define IOCTL_DMC_CREATE_CACHE \
@@ -55,7 +54,7 @@
 #define IOCTL_DMC_SET_POLICY \
     CTL_CODE(DMC_DEVICE_TYPE, 0x806, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 
-/* Request: Bind a cache + metadata device to a filtered origin disk/volume */
+/* Request: Bind a cache + metadata partition to a filtered origin volume */
 typedef struct dmc_ioctl_create_req {
     dmc_u32 abi_version;
     dmc_u32 block_size;
@@ -64,8 +63,8 @@ typedef struct dmc_ioctl_create_req {
     dmc_u32 format_metadata;      /* Non-zero to format fresh metadata */
     dmc_u32 dirty_high_watermark; /* 0 = default (70%) */
     dmc_u32 sequential_threshold; /* 0 = default (16 blocks) */
-    dmc_u32 flags;
-    dmc_u16 origin_device_path[DMC_MAX_PATH_CHARS]; /* NT path e.g. \Device\HarddiskVolume3 */
+    dmc_u32 flags;                /* DMC_CREATE_FLAG_* */
+    dmc_u16 origin_device_path[DMC_MAX_PATH_CHARS]; /* NT path e.g. \Device\HarddiskVolume3 or VolumeUniqueId */
     dmc_u16 cache_device_path[DMC_MAX_PATH_CHARS];  /* NT path e.g. \Device\Harddisk1\Partition1 */
     dmc_u16 meta_device_path[DMC_MAX_PATH_CHARS];   /* NT path e.g. \Device\Harddisk1\Partition2 */
 } dmc_ioctl_create_req_t;
@@ -75,16 +74,16 @@ typedef struct dmc_ioctl_create_resp {
     dmc_u32 recovered_from_crash;
     dmc_u64 origin_blocks;
     dmc_u32 cache_blocks;
-    dmc_u32 reserved;
+    dmc_u32 persisted;
 } dmc_ioctl_create_resp_t;
 
-/* Request: Detach/destroy a cache instance (flushes dirty blocks cleanly unless force != 0) */
+/* Request: Detach/destroy a cache instance */
 typedef struct dmc_ioctl_destroy_req {
     dmc_u32 instance_id;
-    dmc_u32 force;
+    dmc_u32 flags; /* DMC_DESTROY_FLAG_* */
 } dmc_ioctl_destroy_req_t;
 
-/* Request/Response: Query detailed runtime statistics */
+/* Request/Response: Query detailed runtime statistics & volume protection status */
 typedef struct dmc_ioctl_status_req {
     dmc_u32 instance_id;
     dmc_u32 reserved;
@@ -93,7 +92,10 @@ typedef struct dmc_ioctl_status_req {
 typedef struct dmc_ioctl_status_resp {
     dmc_u32 instance_id;
     dmc_u32 active;
+    dmc_u32 is_protected_volume; /* Non-zero if volume hosts boot/paging/hiber/dump files */
+    dmc_u32 persisted;           /* Non-zero if binding is stored in registry for auto-reattach */
     dmc_stats_t stats;
+    dmc_u16 volume_unique_id[DMC_MAX_VOLID_CHARS];
     dmc_u16 origin_device_path[DMC_MAX_PATH_CHARS];
     dmc_u16 cache_device_path[DMC_MAX_PATH_CHARS];
     dmc_u16 meta_device_path[DMC_MAX_PATH_CHARS];
@@ -111,7 +113,7 @@ typedef struct dmc_ioctl_set_policy_req {
     dmc_u32 policy; /* dmc_policy_type_t */
 } dmc_ioctl_set_policy_req_t;
 
-/* Request/Response: Flush all dirty blocks to origin and commit metadata */
+/* Request/Response: Flush dirty blocks to origin and commit metadata */
 typedef struct dmc_ioctl_flush_req {
     dmc_u32 instance_id;
     dmc_u32 max_blocks; /* 0 = flush all dirty blocks */
@@ -122,7 +124,7 @@ typedef struct dmc_ioctl_flush_resp {
     dmc_u32 remaining_dirty;
 } dmc_ioctl_flush_resp_t;
 
-/* Response: List all active cache instance IDs */
+/* Response: List all filtered volume instance IDs */
 typedef struct dmc_ioctl_list_resp {
     dmc_u32 count;
     dmc_u32 instance_ids[DMC_MAX_INSTANCES];

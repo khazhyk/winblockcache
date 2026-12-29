@@ -1,4 +1,4 @@
-name: CI
+name: Windows CI
 
 on:
   workflow_dispatch:
@@ -8,27 +8,8 @@ on:
     branches: [ main ]
 
 jobs:
-  linux-core-tests:
-    name: Linux Core Tests (ASan + UBSan)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Configure & Build (ASan/UBSan)
-        run: |
-          cmake -S . -B build -DDMC_ENABLE_SANITIZERS=ON
-          cmake --build build --parallel
-
-      - name: Run Unit & Oracle Stress Tests
-        run: ctest --test-dir build --output-on-failure
-
-      - name: Run Workload Simulator
-        run: |
-          ./build/winblockcache_sim --mode writeback --ops 10000
-          ./build/winblockcache_sim --mode writethrough --ops 10000
-
   windows-core-tests:
-    name: Windows Core Tests & CLI (MSVC / CMake)
+    name: Windows Core Tests, Simulator & CLI (MSVC)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -38,8 +19,13 @@ jobs:
           cmake -S . -B build -A x64
           cmake --build build --config Release --parallel
 
-      - name: Run Unit & Oracle Stress Tests
-        run: ctest --test-dir build -C Release --output-on-failure
+      - name: Run Unit, Oracle & Win32 Concurrency Tests
+        run: ctest --test-dir build -C Release --output-on-failure --verbose
+
+      - name: Run Workload Simulator
+        run: |
+          .\build\Release\winblockcache_sim.exe --mode writeback --ops 10000
+          .\build\Release\winblockcache_sim.exe --mode writethrough --ops 10000
 
   windows-kmdf-driver:
     name: Windows KMDF Driver (${{ matrix.configuration }} ${{ matrix.platform }})
@@ -60,7 +46,7 @@ jobs:
       - name: Restore WDK & SDK NuGet Packages
         run: nuget restore .\packages.config -PackagesDirectory .\packages\
 
-      - name: Build KMDF Filter Driver & CLI
+      - name: Build KMDF Filter Driver & CLI (WDK + InfVerif + ApiValidator + Inf2Cat)
         shell: pwsh
         run: |
           $wdkBin = (Get-ChildItem -Path ".\packages\Microsoft.Windows.WDK.x64.*\c\bin\*\x64" -Directory | Select-Object -First 1).FullName
@@ -76,7 +62,7 @@ jobs:
             /p:SpectreMitigation=false `
             /m
 
-      - name: Upload Driver & CLI Artifacts
+      - name: Upload Driver Package & CLI Artifacts
         uses: actions/upload-artifact@v7
         with:
           name: winblockcache-${{ matrix.configuration }}-${{ matrix.platform }}

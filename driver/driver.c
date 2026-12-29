@@ -1,9 +1,9 @@
 /*
- * winblockcache - Windows KMDF Driver Entry, Filter Attachment & Control Device
+ * winblockcache - Windows KMDF Driver Entry, Filter Attachment,
+ *                 Boot/Paging Volume Protection & Control Device
  *
- * Exposes \\.\WinBlockCacheCtl to user-mode tools (winblockcachectl.exe) while
- * attaching as a Volume Upper Filter driver to intercept block I/O on bound
- * volumes with transparent pass-through on unbound volumes.
+ * Exposes \\.\WinBlockCacheCtl to winblockcachectl.exe while attaching as a
+ * Volume Upper Filter driver to intercept block I/O on bound volumes.
  */
 
 #include "driver.h"
@@ -24,18 +24,21 @@ static PDMC_FILTER_CONTEXT find_filter_by_id_locked(_In_ ULONG InstanceId) {
     return NULL;
 }
 
-static PDMC_FILTER_CONTEXT find_filter_by_path_locked(_In_ PCWSTR OriginNtPath) {
+static PDMC_FILTER_CONTEXT find_filter_by_path_or_id_locked(_In_ PCWSTR TargetStr) {
     PLIST_ENTRY entry;
     UNICODE_STRING target;
-    RtlInitUnicodeString(&target, OriginNtPath);
+    RtlInitUnicodeString(&target, TargetStr);
 
     for (entry = g_DmcGlobal.FilterListHead.Flink;
          entry != &g_DmcGlobal.FilterListHead;
          entry = entry->Flink) {
         PDMC_FILTER_CONTEXT ctx = CONTAINING_RECORD(entry, DMC_FILTER_CONTEXT, ListEntry);
-        UNICODE_STRING cur;
-        RtlInitUnicodeString(&cur, ctx->OriginDevicePath);
-        if (RtlEqualUnicodeString(&target, &cur, TRUE)) {
+        UNICODE_STRING curPath;
+        UNICODE_STRING curUid;
+        RtlInitUnicodeString(&curPath, ctx->OriginDevicePath);
+        RtlInitUnicodeString(&curUid, ctx->VolumeUniqueId);
+        if (RtlEqualUnicodeString(&target, &curPath, TRUE) ||
+            RtlEqualUnicodeString(&target, &curUid, TRUE)) {
             return ctx;
         }
     }
@@ -77,7 +80,7 @@ static VOID dmc_ctl_evt_ioctl(
                 req->meta_device_path[DMC_MAX_PATH_CHARS - 1] = 0;
 
                 KeWaitForSingleObject(&g_DmcGlobal.ListLock, Executive, KernelMode, FALSE, NULL);
-                ctx = find_filter_by_path_locked((PCWSTR)req->origin_device_path);
+                ctx = find_filter_by_path_or_id_locked((PCWSTR)req->origin_device_path);
                 if (ctx) {
                     WdfObjectReference(ctx->Device);
                 }
@@ -113,7 +116,7 @@ static VOID dmc_ctl_evt_ioctl(
             if (!ctx) {
                 status = STATUS_NOT_FOUND;
             } else {
-                status = DmcDetachCacheFromFilter(ctx, req->force ? TRUE : FALSE);
+                status = DmcDetachCacheFromFilter(ctx, req->flags);
                 WdfObjectDereference(ctx->Device);
             }
         }
@@ -143,7 +146,10 @@ static VOID dmc_ctl_evt_ioctl(
                 RtlZeroMemory(resp, sizeof(*resp));
                 KeWaitForSingleObject(&ctx->LifecycleLock, Executive, KernelMode, FALSE, NULL);
                 resp->instance_id = ctx->InstanceId;
-                resp->active = (InterlockedCompareExchange(&ctx->CacheActive, 0, 0) != 0) ? 1U : 0U;
+                resp->active = (InterlockedCompareExchange(&ctx->IoState, 0, 0) == DMC_IO_ACTIVE) ? 1U : 0U;
+                resp->is_protected_volume = (InterlockedCompareExchange(&ctx->SpecialFileCount, 0, 0) > 0) ? 1U : 0U;
+                resp->persisted = ctx->PersistedBinding ? 1U : 0U;
+                (void)RtlStringCchCopyW((PWSTR)resp->volume_unique_id, DMC_MAX_VOLID_CHARS, ctx->VolumeUniqueId);
                 (void)RtlStringCchCopyW((PWSTR)resp->origin_device_path, DMC_MAX_PATH_CHARS, ctx->OriginDevicePath);
                 (void)RtlStringCchCopyW((PWSTR)resp->cache_device_path, DMC_MAX_PATH_CHARS, ctx->CacheDevicePath);
                 (void)RtlStringCchCopyW((PWSTR)resp->meta_device_path, DMC_MAX_PATH_CHARS, ctx->MetaDevicePath);
@@ -176,11 +182,18 @@ static VOID dmc_ctl_evt_ioctl(
                 status = STATUS_NOT_FOUND;
             } else {
                 KeWaitForSingleObject(&ctx->LifecycleLock, Executive, KernelMode, FALSE, NULL);
-                if (!ctx->Engine) {
+                if (!ctx->Engine || InterlockedCompareExchange(&ctx->IoState, 0, 0) != DMC_IO_ACTIVE) {
                     status = STATUS_DEVICE_NOT_READY;
                 } else {
                     dmc_status_t dmcSt = dmc_engine_set_mode(ctx->Engine, (dmc_mode_t)req->mode);
                     status = (dmcSt == DMC_OK) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+                    if (NT_SUCCESS(status) && ctx->PersistedBinding) {
+                        DMC_PERSISTED_BINDING b;
+                        if (NT_SUCCESS(DmcRegistryLoadBinding(ctx->VolumeUniqueId, &b))) {
+                            b.Mode = req->mode;
+                            (VOID)DmcRegistrySaveBinding(ctx->VolumeUniqueId, &b);
+                        }
+                    }
                 }
                 KeReleaseMutex(&ctx->LifecycleLock, FALSE);
                 WdfObjectDereference(ctx->Device);
@@ -206,7 +219,7 @@ static VOID dmc_ctl_evt_ioctl(
                 status = STATUS_NOT_FOUND;
             } else {
                 KeWaitForSingleObject(&ctx->LifecycleLock, Executive, KernelMode, FALSE, NULL);
-                if (!ctx->Engine) {
+                if (!ctx->Engine || InterlockedCompareExchange(&ctx->IoState, 0, 0) != DMC_IO_ACTIVE) {
                     status = STATUS_DEVICE_NOT_READY;
                 } else {
                     dmc_status_t dmcSt = dmc_engine_set_policy(ctx->Engine, (dmc_policy_type_t)req->policy);
@@ -243,7 +256,7 @@ static VOID dmc_ctl_evt_ioctl(
                 status = STATUS_NOT_FOUND;
             } else {
                 KeWaitForSingleObject(&ctx->LifecycleLock, Executive, KernelMode, FALSE, NULL);
-                if (!ctx->Engine) {
+                if (!ctx->Engine || InterlockedCompareExchange(&ctx->IoState, 0, 0) != DMC_IO_ACTIVE) {
                     status = STATUS_DEVICE_NOT_READY;
                 } else {
                     dmc_u32 flushed = 0;
@@ -346,18 +359,61 @@ NTSTATUS DmcCreateControlDevice(_In_ WDFDRIVER Driver) {
     return STATUS_SUCCESS;
 }
 
-/* ---------- Filter Device PnP Attachment & Cleanup ---------- */
+/* ---------- Filter Device PnP Attachment, Protection & Auto-Reattach ---------- */
 
 static VOID dmc_evt_filter_context_cleanup(_In_ WDFOBJECT DeviceObject) {
     PDMC_FILTER_CONTEXT ctx = DmcGetFilterContext((WDFDEVICE)DeviceObject);
     DmcFilterCleanupAll(ctx);
 }
 
+static NTSTATUS dmc_evt_self_managed_io_init(_In_ WDFDEVICE Device) {
+    PDMC_FILTER_CONTEXT ctx = DmcGetFilterContext(Device);
+
+    /* Query stable volume unique ID once lower target is started */
+    (VOID)DmcQueryVolumeUniqueId(Device, ctx->OriginDevicePath, ctx->VolumeUniqueId, DMC_MAX_VOLID_CHARS);
+
+    /* Auto-reattach persisted cache bindings BEFORE NTFS mounts the volume */
+    return DmcTryAutoAttachOnBoot(ctx);
+}
+
 static VOID dmc_evt_self_managed_io_flush(_In_ WDFDEVICE Device) {
     PDMC_FILTER_CONTEXT ctx = DmcGetFilterContext(Device);
-    if (InterlockedCompareExchange(&ctx->CacheActive, 0, 0) != 0) {
-        (VOID)DmcDetachCacheFromFilter(ctx, FALSE);
+    if (InterlockedCompareExchange(&ctx->IoState, 0, 0) == DMC_IO_ACTIVE) {
+        /* Flush cleanly on volume removal / shutdown while preserving registry binding */
+        (VOID)DmcDetachCacheFromFilter(ctx, DMC_DESTROY_FLAG_KEEP_BINDING);
     }
+}
+
+/*
+ * Tracks special-file usage (pagefile.sys, hiberfil.sys, crashdump, boot) to
+ * prevent memory-manager paging deadlocks on cached volumes.
+ */
+static NTSTATUS dmc_evt_usage_notification_ex(
+    _In_ WDFDEVICE             Device,
+    _In_ WDF_SPECIAL_FILE_TYPE NotificationType,
+    _In_ BOOLEAN               IsInNotificationPath
+) {
+    PDMC_FILTER_CONTEXT ctx = DmcGetFilterContext(Device);
+
+    if (NotificationType == WdfSpecialFilePaging ||
+        NotificationType == WdfSpecialFileHibernation ||
+        NotificationType == WdfSpecialFileDump ||
+        NotificationType == WdfSpecialFileBoot) {
+        if (IsInNotificationPath) {
+            if (InterlockedCompareExchange(&ctx->IoState, 0, 0) != DMC_IO_PASSTHROUGH) {
+                dmc_pal_log(DMC_LOG_WARN,
+                            "Blocking special-file (%u) placement on actively cached volume #%u",
+                            (unsigned)NotificationType, ctx->InstanceId);
+                return STATUS_ACCESS_DENIED;
+            }
+            InterlockedIncrement(&ctx->SpecialFileCount);
+        } else {
+            if (InterlockedDecrement(&ctx->SpecialFileCount) < 0) {
+                InterlockedExchange(&ctx->SpecialFileCount, 0);
+            }
+        }
+    }
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS DmcEvtDriverDeviceAdd(
@@ -373,7 +429,7 @@ NTSTATUS DmcEvtDriverDeviceAdd(
 
     UNREFERENCED_PARAMETER(Driver);
 
-    /* Configure as a transparent storage volume upper filter */
+    /* Configure as a storage volume upper filter */
     WdfFdoInitSetFilter(DeviceInit);
 
     /* Intercept IRP_MJ_FLUSH_BUFFERS so filesystem flushes commit cache metadata */
@@ -389,7 +445,9 @@ NTSTATUS DmcEvtDriverDeviceAdd(
     }
 
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnpCallbacks);
+    pnpCallbacks.EvtDeviceSelfManagedIoInit = dmc_evt_self_managed_io_init;
     pnpCallbacks.EvtDeviceSelfManagedIoFlush = dmc_evt_self_managed_io_flush;
+    pnpCallbacks.EvtDeviceUsageNotificationEx = dmc_evt_usage_notification_ex;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnpCallbacks);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, DMC_FILTER_CONTEXT);
@@ -404,8 +462,11 @@ NTSTATUS DmcEvtDriverDeviceAdd(
     RtlZeroMemory(ctx, sizeof(*ctx));
     InitializeListHead(&ctx->ListEntry);
     ctx->Device = device;
+    ctx->IoState = DMC_IO_PASSTHROUGH;
+    ExInitializeRundownProtection(&ctx->PassThroughRundown);
+    ExInitializeRundownProtection(&ctx->ActiveRundown);
+    KeInitializeEvent(&ctx->TransitionDoneEvent, NotificationEvent, TRUE);
     KeInitializeMutex(&ctx->LifecycleLock, 0);
-    KeInitializeEvent(&ctx->DrainEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&ctx->BgStopEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&ctx->BgWakeEvent, NotificationEvent, FALSE);
 
@@ -462,6 +523,7 @@ NTSTATUS DriverEntry(
     if (!NT_SUCCESS(status)) {
         return status;
     }
+    g_DmcGlobal.Driver = driver;
 
     status = DmcCreateControlDevice(driver);
     if (!NT_SUCCESS(status)) {

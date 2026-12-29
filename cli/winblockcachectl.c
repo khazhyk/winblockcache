@@ -1,16 +1,15 @@
 /*
  * winblockcache - Windows User-Mode Management CLI (winblockcachectl.exe)
  *
- * Communicates with the winblockcache.sys KMDF filter driver over
- * \\.\WinBlockCacheCtl using the IOCTLs defined in dmcache_ioctl.h.
+ * Communicates with winblockcache.sys over \\.\WinBlockCacheCtl (ABI v2).
  *
  * Commands:
  *   winblockcachectl list
  *   winblockcachectl status [--id <id>]
- *   winblockcachectl create --origin <D:|\Device\...> --cache <dev> --meta <dev>
- *                     [--block-size <KB>] [--mode writethrough|writeback|passthrough]
- *                     [--policy smq|cleaner] [--format]
- *   winblockcachectl destroy --id <id> [--force]
+ *   winblockcachectl create --origin <D:|\Device\...|VOL_...> --cache <dev> --meta <dev>
+ *                           [--block-size <KB>] [--mode writethrough|writeback|passthrough]
+ *                           [--policy smq|cleaner] [--format] [--persist | --no-persist]
+ *   winblockcachectl destroy --id <id> [--force] [--keep-binding]
  *   winblockcachectl set-mode --id <id> --mode <writethrough|writeback|passthrough>
  *   winblockcachectl set-policy --id <id> --policy <smq|cleaner>
  *   winblockcachectl flush --id <id> [--max-blocks <N>]
@@ -71,17 +70,53 @@ static int parse_policy(const wchar_t *s, dmc_u32 *out) {
     return 0;
 }
 
+/* Best-effort filesystem buffer flush when targeting a drive letter (e.g. "D:") */
+static void flush_drive_letter_if_applicable(const wchar_t *input) {
+    wchar_t volPath[16];
+    HANDLE hVol;
+
+    if (!input) return;
+    if (wcslen(input) >= 2 && input[1] == L':' && (input[2] == L'\0' || input[2] == L'\\')) {
+        swprintf_s(volPath, 16, L"\\\\.\\%lc:", input[0]);
+    } else if (_wcsnicmp(input, L"\\\\.\\", 4) == 0 && wcslen(input) >= 6 && input[5] == L':') {
+        swprintf_s(volPath, 16, L"\\\\.\\%lc:", input[4]);
+    } else {
+        return;
+    }
+
+    hVol = CreateFileW(volPath, GENERIC_READ | GENERIC_WRITE,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE,
+                       NULL, OPEN_EXISTING, 0, NULL);
+    if (hVol != INVALID_HANDLE_VALUE) {
+        (void)FlushFileBuffers(hVol);
+        CloseHandle(hVol);
+    }
+}
+
 /*
- * Resolves a DOS drive letter (e.g., "D:" or "\\.\D:") into its NT device path
- * (e.g., "\Device\HarddiskVolume3"). If input already begins with "\Device\",
- * copies it verbatim.
+ * Resolves a DOS drive letter (e.g. "D:" or "\\.\D:") into its NT device path
+ * (e.g. "\Device\HarddiskVolume3"), or converts "\\?\Volume{...}" into
+ * kernel-openable "\??\Volume{...}".
  */
 static int resolve_nt_path(const wchar_t *input, dmc_u16 out_path[DMC_MAX_PATH_CHARS]) {
     wchar_t dosName[16];
     wchar_t target[DMC_MAX_PATH_CHARS];
 
-    if (_wcsnicmp(input, L"\\Device\\", 8) == 0) {
+    if (_wcsnicmp(input, L"\\Device\\", 8) == 0 ||
+        _wcsnicmp(input, L"\\??\\", 4) == 0 ||
+        _wcsnicmp(input, L"VOL_", 4) == 0) {
         wcsncpy_s((wchar_t *)out_path, DMC_MAX_PATH_CHARS, input, _TRUNCATE);
+        return 1;
+    }
+
+    if (_wcsnicmp(input, L"\\\\?\\", 4) == 0) {
+        /* Convert Win32 \\?\Volume{...} (strip trailing backslash if any) to \??\Volume{...} */
+        size_t len;
+        swprintf_s((wchar_t *)out_path, DMC_MAX_PATH_CHARS, L"\\??\\%ls", input + 4);
+        len = wcslen((wchar_t *)out_path);
+        if (len > 4 && out_path[len - 1] == L'\\') {
+            out_path[len - 1] = L'\0';
+        }
         return 1;
     }
 
@@ -119,7 +154,8 @@ static HANDLE open_ctl_device(void) {
         NULL
     );
     if (h == INVALID_HANDLE_VALUE) {
-        fwprintf(stderr, L"Error: cannot open %ls (Win32 error %lu). Is winblockcache.sys loaded and are you running as Administrator?\n",
+        fwprintf(stderr,
+                 L"Error: cannot open %ls (Win32 error %lu). Is winblockcache.sys loaded and are you running as Administrator?\n",
                  DMC_CTL_USER_PATH_W, GetLastError());
     }
     return h;
@@ -131,14 +167,21 @@ static void print_status(const dmc_ioctl_status_resp_t *st) {
     double read_hr = (total_reads > 0.0) ? (100.0 * (double)st->stats.read_hits / total_reads) : 0.0;
     double write_hr = (total_writes > 0.0) ? (100.0 * (double)st->stats.write_hits / total_writes) : 0.0;
 
-    wprintf(L"Instance #%u [%ls]\n", st->instance_id, st->active ? L"ACTIVE" : L"PASSTHROUGH (UNBOUND)");
+    wprintf(L"Instance #%u [%ls%ls]\n",
+            st->instance_id,
+            st->active ? L"ACTIVE" : L"PASSTHROUGH (UNBOUND)",
+            st->is_protected_volume ? L" | PROTECTED: BOOT/PAGING" : L"");
+    wprintf(L"  Volume ID     : %ls\n", (const wchar_t *)st->volume_unique_id);
     wprintf(L"  Origin Device : %ls\n", (const wchar_t *)st->origin_device_path);
     if (!st->active) {
         return;
     }
     wprintf(L"  Cache Device  : %ls\n", (const wchar_t *)st->cache_device_path);
     wprintf(L"  Meta Device   : %ls\n", (const wchar_t *)st->meta_device_path);
-    wprintf(L"  Mode / Policy : %ls / %ls\n", mode_to_str(st->stats.mode), policy_to_str(st->stats.policy));
+    wprintf(L"  Mode / Policy : %ls / %ls (persisted=%ls)\n",
+            mode_to_str(st->stats.mode),
+            policy_to_str(st->stats.policy),
+            st->persisted ? L"yes" : L"no");
     wprintf(L"  Block Size    : %u KiB\n", st->stats.block_size / 1024U);
     wprintf(L"  Occupancy     : %u / %u cache blocks (%u dirty)\n",
             st->stats.used_blocks, st->stats.cache_blocks, st->stats.dirty_blocks);
@@ -196,10 +239,12 @@ static int cmd_list_or_status(HANDLE h, int filter_id, int verbose) {
             if (verbose) {
                 print_status(&resp);
             } else {
-                wprintf(L"  #%u  %-12ls  %ls\n",
+                wprintf(L"  #%u  %-12ls  %-11ls  %ls  (%ls)\n",
                         resp.instance_id,
                         resp.active ? mode_to_str(resp.stats.mode) : L"unbound",
-                        (const wchar_t *)resp.origin_device_path);
+                        resp.is_protected_volume ? L"[PROTECTED]" : (resp.persisted ? L"[PERSIST]" : L""),
+                        (const wchar_t *)resp.origin_device_path,
+                        (const wchar_t *)resp.volume_unique_id);
             }
         }
     }
@@ -207,17 +252,18 @@ static int cmd_list_or_status(HANDLE h, int filter_id, int verbose) {
 }
 
 static void print_usage(void) {
-    wprintf(L"winblockcache control utility (winblockcachectl)\n\n"
+    wprintf(L"winblockcache control utility (winblockcachectl, ABI v%u)\n\n"
             L"Usage:\n"
             L"  winblockcachectl list\n"
             L"  winblockcachectl status [--id <id>]\n"
-            L"  winblockcachectl create --origin <D:|\\Device\\...> --cache <dev> --meta <dev>\n"
-            L"                    [--block-size <KB>] [--mode writethrough|writeback|passthrough]\n"
-            L"                    [--policy smq|cleaner] [--format]\n"
-            L"  winblockcachectl destroy --id <id> [--force]\n"
+            L"  winblockcachectl create --origin <D:|\\Device\\...|VOL_...> --cache <dev> --meta <dev>\n"
+            L"                          [--block-size <KB>] [--mode writethrough|writeback|passthrough]\n"
+            L"                          [--policy smq|cleaner] [--format] [--persist|--no-persist]\n"
+            L"  winblockcachectl destroy --id <id> [--force] [--keep-binding]\n"
             L"  winblockcachectl set-mode --id <id> --mode <writethrough|writeback|passthrough>\n"
             L"  winblockcachectl set-policy --id <id> --policy <smq|cleaner>\n"
-            L"  winblockcachectl flush --id <id> [--max-blocks <N>]\n");
+            L"  winblockcachectl flush --id <id> [--max-blocks <N>]\n",
+            DMC_IOCTL_ABI_VERSION);
 }
 
 int wmain(int argc, wchar_t **argv) {
@@ -249,6 +295,7 @@ int wmain(int argc, wchar_t **argv) {
         dmc_ioctl_create_resp_t resp;
         DWORD returned = 0;
         const wchar_t *origin = NULL, *cache = NULL, *meta = NULL;
+        int persist_override = -1;
 
         ZeroMemory(&req, sizeof(req));
         req.abi_version = DMC_IOCTL_ABI_VERSION;
@@ -276,6 +323,10 @@ int wmain(int argc, wchar_t **argv) {
                 }
             } else if (_wcsicmp(argv[i], L"--format") == 0) {
                 req.format_metadata = 1U;
+            } else if (_wcsicmp(argv[i], L"--persist") == 0) {
+                persist_override = 1;
+            } else if (_wcsicmp(argv[i], L"--no-persist") == 0) {
+                persist_override = 0;
             }
         }
 
@@ -284,6 +335,12 @@ int wmain(int argc, wchar_t **argv) {
             CloseHandle(h);
             return 1;
         }
+
+        /* Default to persistent boot auto-reattach for writeback mode for crash safety */
+        if (persist_override == 1 || (persist_override == -1 && req.mode == DMC_MODE_WRITEBACK)) {
+            req.flags |= DMC_CREATE_FLAG_PERSIST;
+        }
+
         if (!resolve_nt_path(origin, req.origin_device_path) ||
             !resolve_nt_path(cache, req.cache_device_path) ||
             !resolve_nt_path(meta, req.meta_device_path)) {
@@ -291,27 +348,30 @@ int wmain(int argc, wchar_t **argv) {
             return 1;
         }
 
+        flush_drive_letter_if_applicable(origin);
+
         if (!DeviceIoControl(h, IOCTL_DMC_CREATE_CACHE, &req, sizeof(req),
                              &resp, sizeof(resp), &returned, NULL)) {
             fwprintf(stderr, L"Error: IOCTL_DMC_CREATE_CACHE failed (error %lu)\n", GetLastError());
             rc = 1;
         } else {
-            wprintf(L"Attached dm-cache instance #%u (origin=%llu blocks, cache=%u blocks, recovered=%u)\n",
+            wprintf(L"Attached winblockcache instance #%u (origin=%llu blocks, cache=%u blocks, recovered=%u, persisted=%u)\n",
                     resp.instance_id, (unsigned long long)resp.origin_blocks,
-                    resp.cache_blocks, resp.recovered_from_crash);
+                    resp.cache_blocks, resp.recovered_from_crash, resp.persisted);
         }
     } else if (_wcsicmp(argv[1], L"destroy") == 0) {
         dmc_ioctl_destroy_req_t req = { 0, 0 };
         DWORD returned = 0;
         for (int i = 2; i < argc; ++i) {
             if (_wcsicmp(argv[i], L"--id") == 0 && i + 1 < argc) req.instance_id = (dmc_u32)_wtoi(argv[++i]);
-            else if (_wcsicmp(argv[i], L"--force") == 0) req.force = 1U;
+            else if (_wcsicmp(argv[i], L"--force") == 0) req.flags |= DMC_DESTROY_FLAG_FORCE;
+            else if (_wcsicmp(argv[i], L"--keep-binding") == 0) req.flags |= DMC_DESTROY_FLAG_KEEP_BINDING;
         }
         if (!DeviceIoControl(h, IOCTL_DMC_DESTROY_CACHE, &req, sizeof(req), NULL, 0, &returned, NULL)) {
             fwprintf(stderr, L"Error: IOCTL_DMC_DESTROY_CACHE failed (error %lu)\n", GetLastError());
             rc = 1;
         } else {
-            wprintf(L"Detached dm-cache instance #%u\n", req.instance_id);
+            wprintf(L"Detached winblockcache instance #%u\n", req.instance_id);
         }
     } else if (_wcsicmp(argv[1], L"set-mode") == 0) {
         dmc_ioctl_set_mode_req_t req = { 0, 0 };
