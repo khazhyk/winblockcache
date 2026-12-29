@@ -54,15 +54,24 @@ jobs:
 
       - name: Add MSBuild to PATH
         uses: microsoft/setup-msbuild@v2
+        with:
+          msbuild-architecture: x64
 
       - name: Restore WDK & SDK NuGet Packages
         run: nuget restore .\packages.config -PackagesDirectory .\packages\
 
       - name: Build KMDF Filter Driver & CLI
+        shell: pwsh
         run: |
+          $wdkBin = (Get-ChildItem -Path ".\packages\Microsoft.Windows.WDK.x64.*\c\bin\*\x64" -Directory | Select-Object -First 1).FullName
+          if ($wdkBin) {
+            Write-Host "Adding WDK bin to PATH: $wdkBin"
+            $env:PATH = "$wdkBin;$env:PATH"
+          }
           msbuild winblockcache.sln `
             /p:Configuration=${{ matrix.configuration }} `
             /p:Platform=${{ matrix.platform }} `
+            /p:PreferredToolArchitecture=x64 `
             /p:SignMode=Off `
             /p:SpectreMitigation=false `
             /m
