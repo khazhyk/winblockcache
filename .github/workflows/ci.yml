@@ -12,7 +12,7 @@ jobs:
     name: Linux Core Tests (ASan + UBSan)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Configure & Build (ASan/UBSan)
         run: |
@@ -31,7 +31,7 @@ jobs:
     name: Windows Core Tests & CLI (MSVC / CMake)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Configure & Build
         run: |
@@ -50,7 +50,7 @@ jobs:
         configuration: [ Debug, Release ]
         platform: [ x64 ]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Add MSBuild to PATH
         uses: microsoft/setup-msbuild@v2
@@ -68,7 +68,7 @@ jobs:
             /m
 
       - name: Upload Driver & CLI Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: winblockcache-${{ matrix.configuration }}-${{ matrix.platform }}
           path: |
