@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  linux-core-tests:
+    name: Linux Core Tests (ASan + UBSan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure & Build (ASan/UBSan)
+        run: |
+          cmake -S . -B build -DDMC_ENABLE_SANITIZERS=ON
+          cmake --build build --parallel
+
+      - name: Run Unit & Oracle Stress Tests
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Run Workload Simulator
+        run: |
+          ./build/winblockcache_sim --mode writeback --ops 10000
+          ./build/winblockcache_sim --mode writethrough --ops 10000
+
+  windows-core-tests:
+    name: Windows Core Tests & CLI (MSVC / CMake)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure & Build
+        run: |
+          cmake -S . -B build -A x64
+          cmake --build build --config Release --parallel
+
+      - name: Run Unit & Oracle Stress Tests
+        run: ctest --test-dir build -C Release --output-on-failure
+
+  windows-kmdf-driver:
+    name: Windows KMDF Driver (${{ matrix.configuration }} ${{ matrix.platform }})
+    runs-on: windows-2025-vs2026
+    strategy:
+      fail-fast: false
+      matrix:
+        configuration: [ Debug, Release ]
+        platform: [ x64 ]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Restore WDK & SDK NuGet Packages
+        run: nuget restore .\packages.config -PackagesDirectory .\packages\
+
+      - name: Build KMDF Filter Driver & CLI
+        run: |
+          msbuild winblockcache.sln `
+            /p:Configuration=${{ matrix.configuration }} `
+            /p:Platform=${{ matrix.platform }} `
+            /p:SignMode=Off `
+            /p:SpectreMitigation=false `
+            /m
+
+      - name: Upload Driver & CLI Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: winblockcache-${{ matrix.configuration }}-${{ matrix.platform }}
+          path: |
+            driver/${{ matrix.platform }}/${{ matrix.configuration }}/**/*.sys
+            driver/${{ matrix.platform }}/${{ matrix.configuration }}/**/*.inf
+            cli/${{ matrix.platform }}/${{ matrix.configuration }}/winblockcachectl.exe
+            ${{ matrix.platform }}/${{ matrix.configuration }}/**/*.sys
+            ${{ matrix.platform }}/${{ matrix.configuration }}/**/*.inf
+            ${{ matrix.platform }}/${{ matrix.configuration }}/**/*.exe
+          if-no-files-found: warn

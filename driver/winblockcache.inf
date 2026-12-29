@@ -1,0 +1,79 @@
+;
+; winblockcache.inf
+;
+; Windows Storage Volume Upper Filter Driver (KMDF) installation INF
+; Attaches to ClassGUID {71A27CDD-812A-11D0-BEC7-08002BE2092F} (Storage Volumes)
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Volume
+ClassGuid   = {71A27CDD-812A-11D0-BEC7-08002BE2092F}
+Provider    = %ProviderName%
+DriverVer   = 12/12/2026,1.0.0.0
+CatalogFile = winblockcache.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13 ; DriverStore
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+winblockcache.sys = 1,,
+
+[DefaultInstall.NTamd64]
+CopyFiles = @winblockcache.sys
+AddReg    = WinBlockCache.AddReg
+
+[DefaultInstall.NTarm64]
+CopyFiles = @winblockcache.sys
+AddReg    = WinBlockCache.AddReg
+
+[DefaultInstall.NTamd64.Services]
+AddService = WinBlockCache,,WinBlockCache.Service
+
+[DefaultInstall.NTarm64.Services]
+AddService = WinBlockCache,,WinBlockCache.Service
+
+[DefaultUninstall.NTamd64]
+LegacyUninstall = 1
+DelReg          = WinBlockCache.DelReg
+
+[DefaultUninstall.NTarm64]
+LegacyUninstall = 1
+DelReg          = WinBlockCache.DelReg
+
+[DefaultUninstall.NTamd64.Services]
+DelService = WinBlockCache,0x200
+
+[DefaultUninstall.NTarm64.Services]
+DelService = WinBlockCache,0x200
+
+[WinBlockCache.AddReg]
+; Append WinBlockCache to Storage Volume UpperFilters (REG_MULTI_SZ | APPEND = 0x00010008)
+HKLM, System\CurrentControlSet\Control\Class\{71A27CDD-812A-11D0-BEC7-08002BE2092F}, UpperFilters, 0x00010008, WinBlockCache
+
+[WinBlockCache.DelReg]
+; Remove WinBlockCache from Storage Volume UpperFilters (REG_MULTI_SZ | DELETE = 0x00018002)
+HKLM, System\CurrentControlSet\Control\Class\{71A27CDD-812A-11D0-BEC7-08002BE2092F}, UpperFilters, 0x00018002, WinBlockCache
+
+[WinBlockCache.Service]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
+StartType      = 0 ; SERVICE_BOOT_START (required for Volume Upper Filters)
+ErrorControl   = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\winblockcache.sys
+LoadOrderGroup = PnP Filter
+
+[WinBlockCache.Service.Wdf]
+KmdfService = WinBlockCache, WinBlockCache_wdfsect
+
+[WinBlockCache_wdfsect]
+KmdfLibraryVersion = 1.31
+
+[Strings]
+ProviderName = "winblockcache"
+DiskName     = "winblockcache Installation Disk"
+ServiceDesc  = "winblockcache Storage Volume Block Cache Filter Driver"

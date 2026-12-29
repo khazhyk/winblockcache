@@ -1,0 +1,21 @@
+# Build artifacts
+build/
+packages/
+x64/
+ARM64/
+Debug/
+Release/
+.vs/
+*.obj
+*.pdb
+*.ilk
+*.log
+*.tlog
+*.lastbuildstate
+*.sys
+*.cat
+*.exe
+*.lib
+*.a
+*.o
+*.user
