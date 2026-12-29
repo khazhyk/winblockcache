@@ -81,10 +81,7 @@ jobs:
         with:
           name: winblockcache-${{ matrix.configuration }}-${{ matrix.platform }}
           path: |
-            driver/${{ matrix.platform }}/${{ matrix.configuration }}/**/*.sys
-            driver/${{ matrix.platform }}/${{ matrix.configuration }}/**/*.inf
-            cli/${{ matrix.platform }}/${{ matrix.configuration }}/winblockcachectl.exe
-            ${{ matrix.platform }}/${{ matrix.configuration }}/**/*.sys
-            ${{ matrix.platform }}/${{ matrix.configuration }}/**/*.inf
-            ${{ matrix.platform }}/${{ matrix.configuration }}/**/*.exe
-          if-no-files-found: warn
+            ${{ matrix.platform }}/${{ matrix.configuration }}/winblockcache/*
+            ${{ matrix.platform }}/${{ matrix.configuration }}/winblockcache.sys
+            ${{ matrix.platform }}/${{ matrix.configuration }}/winblockcachectl.exe
+          if-no-files-found: error
