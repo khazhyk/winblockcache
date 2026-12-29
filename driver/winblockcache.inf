@@ -67,7 +67,10 @@ ErrorControl   = 1 ; SERVICE_ERROR_NORMAL
 ServiceBinary  = %13%\winblockcache.sys
 LoadOrderGroup = PnP Filter
 
-[WinBlockCache.Service.Wdf]
+[DefaultInstall.NTamd64.Wdf]
+KmdfService = WinBlockCache, WinBlockCache_wdfsect
+
+[DefaultInstall.NTarm64.Wdf]
 KmdfService = WinBlockCache, WinBlockCache_wdfsect
 
 [WinBlockCache_wdfsect]

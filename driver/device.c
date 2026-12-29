@@ -14,9 +14,9 @@ NTSTATUS DmcQueryDeviceNtPath(
     _Out_writes_(MaxChars) PWCHAR OutPath,
     _In_  ULONG     MaxChars
 ) {
-    PDEVICE_OBJECT pdo;
-    ULONG needed = 0;
-    POBJECT_NAME_INFORMATION nameInfo = NULL;
+    WDFMEMORY propMem = NULL;
+    PWCHAR nameBuf = NULL;
+    size_t nameBytes = 0;
     NTSTATUS status;
 
     if (!OutPath || MaxChars == 0) {
@@ -24,35 +24,27 @@ NTSTATUS DmcQueryDeviceNtPath(
     }
     OutPath[0] = L'\0';
 
-    pdo = WdfDeviceWdmGetPhysicalDevice(Device);
-    if (!pdo) {
-        return STATUS_UNSUCCESSFUL;
-    }
-
-    status = ObQueryNameString(pdo, NULL, 0, &needed);
-    if (status != STATUS_INFO_LENGTH_MISMATCH && status != STATUS_BUFFER_TOO_SMALL) {
+    status = WdfDeviceAllocAndQueryProperty(
+        Device,
+        DevicePropertyPhysicalDeviceObjectName,
+        NonPagedPoolNx,
+        WDF_NO_OBJECT_ATTRIBUTES,
+        &propMem
+    );
+    if (!NT_SUCCESS(status)) {
         return status;
     }
-    if (needed == 0 || needed > 4096) {
-        return STATUS_BUFFER_OVERFLOW;
+
+    nameBuf = (PWCHAR)WdfMemoryGetBuffer(propMem, &nameBytes);
+    if (nameBuf && nameBytes >= sizeof(WCHAR)) {
+        size_t chars = nameBytes / sizeof(WCHAR);
+        if (chars > 0 && nameBuf[chars - 1] == L'\0') {
+            chars--;
+        }
+        status = RtlStringCchCopyNW(OutPath, MaxChars, nameBuf, chars);
     }
 
-    nameInfo = (POBJECT_NAME_INFORMATION)ExAllocatePool2(POOL_FLAG_NON_PAGED, needed, DMC_POOL_TAG);
-    if (!nameInfo) {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    status = ObQueryNameString(pdo, nameInfo, needed, &needed);
-    if (NT_SUCCESS(status) && nameInfo->Name.Buffer && nameInfo->Name.Length > 0) {
-        status = RtlStringCchCopyNW(
-            OutPath,
-            MaxChars,
-            nameInfo->Name.Buffer,
-            nameInfo->Name.Length / sizeof(WCHAR)
-        );
-    }
-
-    ExFreePoolWithTag(nameInfo, DMC_POOL_TAG);
+    WdfObjectDelete(propMem);
     return status;
 }
 
