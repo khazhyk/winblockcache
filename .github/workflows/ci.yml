@@ -71,3 +71,34 @@ jobs:
             ${{ matrix.platform }}/${{ matrix.configuration }}/winblockcache.sys
             ${{ matrix.platform }}/${{ matrix.configuration }}/winblockcachectl.exe
           if-no-files-found: error
+
+  windows-kmdf-prefast:
+    name: Windows KMDF PREfast Static Analysis (/analyze)
+    runs-on: windows-2025-vs2026
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@v2
+        with:
+          msbuild-architecture: x64
+
+      - name: Restore WDK & SDK NuGet Packages
+        run: nuget restore .\packages.config -PackagesDirectory .\packages\
+
+      - name: Run WDK PREfast Static Driver Analysis (x64 Release)
+        shell: pwsh
+        run: |
+          $wdkBin = (Get-ChildItem -Path ".\packages\Microsoft.Windows.WDK.x64.*\c\bin\*\x64" -Directory | Select-Object -First 1).FullName
+          if ($wdkBin) {
+            $env:PATH = "$wdkBin;$env:PATH"
+          }
+          msbuild driver\winblockcache.vcxproj `
+            /p:Configuration=Release `
+            /p:Platform=x64 `
+            /p:PreferredToolArchitecture=x64 `
+            /p:SignMode=Off `
+            /p:SpectreMitigation=false `
+            /p:RunCodeAnalysis=true `
+            /p:CodeAnalysisTreatWarningsAsErrors=true `
+            /m

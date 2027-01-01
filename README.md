@@ -85,23 +85,27 @@ ctest --test-dir build -C Release --output-on-failure --verbose
 
 > **Caution:** Never install an unsigned/test-signed storage filter driver directly on a machine with important data. Always validate inside a dedicated Windows VM with Driver Verifier and WinDbg attached.
 
-1. Create a 3-disk test VM on your Windows host:
+### One-Time VM Setup
+1. Create a 3-disk Gen2 test VM on your Windows host:
    ```powershell
    .\scripts\setup-test-vm.ps1 -VmName "WinBlockCacheTest" -IsoPath "C:\ISOs\Win11.iso"
    ```
-2. Inside the VM, enable test signing (`bcdedit /set testsigning on`) and reboot.
-3. Install, test-sign, and enable Driver Verifier:
+2. Install Windows onto Disk 0, enable test signing (`bcdedit /set testsigning on`), optionally install `fio` (`winget install fio`), reboot, and take a golden checkpoint:
    ```powershell
-   .\scripts\run-driver-tests.ps1 -ArtifactDir "C:\winblockcache-Release-x64" -Phase Install
-   shutdown /r /t 0
+   Checkpoint-VM -Name "WinBlockCacheTest" -SnapshotName "CleanBase"
    ```
-4. Run live attach/toggle/detach & SHA-256 verification:
-   ```powershell
-   .\scripts\run-driver-tests.ps1 -ArtifactDir "C:\winblockcache-Release-x64" -Phase Verify
-   ```
-5. Reboot (or hard-reset) the VM and verify boot auto-reattach & recovery:
-   ```powershell
-   .\scripts\run-driver-tests.ps1 -ArtifactDir "C:\winblockcache-Release-x64" -Phase VerifyPostReboot
-   ```
+
+### Fully Automated End-to-End Run (Single Host Command)
+Run [run-hyperv-e2e.ps1](scripts/run-hyperv-e2e.ps1) from an elevated PowerShell prompt on the Hyper-V host (uses PowerShell Direct — no guest networking required):
+```powershell
+$cred = Get-Credential -UserName "Administrator" -Message "Guest VM credentials"
+.\scripts\run-hyperv-e2e.ps1 `
+    -VmName "WinBlockCacheTest" `
+    -ArtifactDir ".\x64\Release\winblockcache" `
+    -CtlExe ".\x64\Release\winblockcachectl.exe" `
+    -GuestCredential $cred
+```
+
+The orchestrator automatically reverts to `CleanBase`, copies the driver & CLI into the guest, test-signs and installs `winblockcache.inf`, enables **Driver Verifier**, reboots, verifies `C:` boot/paging protection, runs concurrent **`fio --verify=crc32c`** (or built-in 4-worker parallel verifier) while live-toggling `writeback`/`writethrough`/`passthrough`, verifies SHA-256 after live detach, performs a **hard power cut (`Stop-VM -TurnOff`)** with dirty writeback data, verifies boot-time Registry GUID auto-reattach & crash recovery, and automatically extracts minidumps (`cdb !analyze -v`) if any bugcheck occurs.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for architectural details and current engineering trade-offs.

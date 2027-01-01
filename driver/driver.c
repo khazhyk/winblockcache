@@ -47,6 +47,12 @@ static PDMC_FILTER_CONTEXT find_filter_by_path_or_id_locked(_In_ PCWSTR TargetSt
 
 /* ---------- Control Device IOCTL Dispatcher ---------- */
 
+static EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL        dmc_ctl_evt_ioctl;
+static EVT_WDF_OBJECT_CONTEXT_CLEANUP            dmc_evt_filter_context_cleanup;
+static EVT_WDF_DEVICE_SELF_MANAGED_IO_INIT       dmc_evt_self_managed_io_init;
+static EVT_WDF_DEVICE_SELF_MANAGED_IO_FLUSH      dmc_evt_self_managed_io_flush;
+static EVT_WDF_DEVICE_USAGE_NOTIFICATION_EX      dmc_evt_usage_notification_ex;
+
 static VOID dmc_ctl_evt_ioctl(
     _In_ WDFQUEUE   Queue,
     _In_ WDFREQUEST Request,

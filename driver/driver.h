@@ -173,9 +173,7 @@ VOID DmcForwardRequestForget(
     _In_ WDFREQUEST Request
 );
 
-VOID DmcBgWritebackThreadRoutine(
-    _In_ PVOID StartContext
-);
+KSTART_ROUTINE DmcBgWritebackThreadRoutine;
 
 /* driver.c */
 DRIVER_INITIALIZE              DriverEntry;

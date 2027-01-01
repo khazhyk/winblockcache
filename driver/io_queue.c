@@ -27,6 +27,9 @@ VOID DmcForwardRequestForget(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request) {
     }
 }
 
+static EVT_WDF_REQUEST_COMPLETION_ROUTINE dmc_passthrough_completion;
+static EVT_WDF_WORKITEM                   dmc_io_workitem_cb;
+
 static VOID dmc_passthrough_completion(
     _In_ WDFREQUEST                     Request,
     _In_ WDFIOTARGET                    Target,
